@@ -363,9 +363,34 @@ def read_password(prompt):
                 print("*", end="", file=sys.stderr, flush=True)
         print(file=sys.stderr)
         return "".join(chars)
-    if sys.stdin.isatty():
-        import getpass
-        return getpass.getpass(prompt)
+    if sys.stdin.isatty():  # Mac and Linux: the same, in raw terminal mode
+        import termios, tty
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        print(prompt, end="", file=sys.stderr, flush=True)
+        chars = []
+        try:
+            tty.setraw(fd)
+            while True:
+                c = os.read(fd, 4).decode("utf-8", "replace")
+                if c in ("\r", "\n"):
+                    break
+                if c == "\x03":
+                    raise KeyboardInterrupt
+                if c in ("\x7f", "\b"):
+                    if chars:
+                        chars.pop()
+                        print("\b \b", end="", file=sys.stderr, flush=True)
+                elif c.startswith("\x1b"):
+                    continue  # arrow keys and the like
+                else:
+                    for ch in c.replace("\r", "").replace("\n", ""):  # a paste can arrive in one read
+                        chars.append(ch)
+                        print("*", end="", file=sys.stderr, flush=True)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            print(file=sys.stderr)
+        return "".join(chars)
     return sys.stdin.readline().rstrip("\n")
 
 
