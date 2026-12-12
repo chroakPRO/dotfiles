@@ -13,6 +13,12 @@
   rp pin [pad]     keep a pad in the list when it is deleted (rp unpin undoes it)
   rp pads          list the pads rp has used; * marks the current one
   rp stop          stop the background helper (it starts again when needed)
+  rp sync on       universal clipboard: what you copy here shows up on your
+                   other machines, and theirs here. The first time it asks for
+                   a sync key: type the same phrase on every machine.
+  rp sync off      stop it (rp sync status: is it on?)
+  rp sync key      change the sync key
+  rp sync          the same as on, but in this terminal until Ctrl+C
 
 rp keeps a background helper connected to the pads you use, so a pull is
 answered from memory and a push waits for one server round trip. If the
@@ -35,7 +41,17 @@ CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~
 HISTORY = os.path.join(os.path.dirname(CONFIG), "pads")  # every pad rp has used
 PINNED = os.path.join(os.path.dirname(CONFIG), "pinned")  # pads rp delete all keeps
 SOCK = os.path.join(os.path.dirname(CONFIG), "helper.sock")  # the background helper
+SYNC = os.path.join(os.path.dirname(CONFIG), "sync")  # the running sync: {"token", "pad"}; its mtime is a heartbeat
+SYNC_LOG = SYNC + ".log"
 KEYS = os.path.join(os.path.dirname(CONFIG), "keys")  # one age key file per encrypted pad
+if os.name == "nt":  # an older rp could lock this folder to elevated shells only (see save_key)
+    try:
+        os.listdir(KEYS)
+    except PermissionError:
+        KEYS += "-user"
+    except OSError:
+        pass
+SYNC_PAD = os.path.join(os.path.dirname(CONFIG), "sync-pad")  # the pad the sync key leads to
 MAX_CHARS = 256 * 1024  # the server rejects a document longer than this
 HELPER_IDLE = 12 * 3600  # the helper exits after this long without a request
 PING_EVERY = 10  # seconds; also how the helper notices a dead connection
@@ -194,19 +210,139 @@ def clipboard(text=None):
         if text is None:
             return subprocess.run(["pbpaste"], capture_output=True, env=env).stdout.decode("utf-8")
         subprocess.run(["pbcopy"], input=text.encode("utf-8"), env=env, check=True)
-    elif os.name == "nt":
-        import base64
-        ps = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
-        if text is None:  # base64 of the UTF-8 bytes, so no code page gets in the way
-            out = subprocess.run(ps + ["$t = Get-Clipboard -Raw; if ($t) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }"],
-                                 capture_output=True, text=True).stdout.strip()
-            return base64.b64decode(out).decode("utf-8") if out else ""
-        encoded = base64.b64encode(text.encode("utf-8")).decode()
-        subprocess.run(ps + [f"Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"],
-                       check=True, capture_output=True)
+    elif os.name == "nt":  # Windows' clipboard uses \r\n; the pad keeps \n like the Mac
+        if text is None:
+            return win_clipboard().replace("\r\n", "\n")
+        win_clipboard(text.replace("\r\n", "\n").replace("\n", "\r\n"))
     else:
         die("--clip works on macOS and Windows; pipe the text instead")
     return text
+
+
+def win_clipboard(text=None):
+    """The Windows clipboard's text, through the Win32 API: cheap enough to read
+    every second, which starting PowerShell is not."""
+    import ctypes
+    from ctypes import wintypes
+    u32, k32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    u32.OpenClipboard.argtypes = [wintypes.HWND]
+    u32.GetClipboardData.argtypes, u32.GetClipboardData.restype = [wintypes.UINT], wintypes.HANDLE
+    u32.SetClipboardData.argtypes, u32.SetClipboardData.restype = [wintypes.UINT, wintypes.HANDLE], wintypes.HANDLE
+    k32.GlobalAlloc.argtypes, k32.GlobalAlloc.restype = [wintypes.UINT, ctypes.c_size_t], wintypes.HGLOBAL
+    k32.GlobalLock.argtypes, k32.GlobalLock.restype = [wintypes.HGLOBAL], ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    CF_UNICODETEXT, GMEM_MOVEABLE = 13, 0x0002
+    for _ in range(20):  # another program may hold the clipboard for a moment
+        if u32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        raise OSError("the clipboard is busy")
+    try:
+        if text is None:
+            handle = u32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return ""  # empty, or not text (an image)
+            pointer = k32.GlobalLock(handle)
+            try:
+                return ctypes.wstring_at(pointer)
+            finally:
+                k32.GlobalUnlock(handle)
+        data = text.encode("utf-16-le") + b"\0\0"
+        handle = k32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        ctypes.memmove(k32.GlobalLock(handle), data, len(data))
+        k32.GlobalUnlock(handle)
+        u32.EmptyClipboard()
+        if not u32.SetClipboardData(CF_UNICODETEXT, handle):
+            k32.GlobalFree(handle)
+            raise OSError("could not set the clipboard")
+        return text
+    finally:
+        u32.CloseClipboard()
+
+
+def sync_key(phrase):
+    """The sync pad and its key from the sync key: the same phrase gives every
+    machine the same pad, without sending a link. The pad's name comes from its
+    own slow hash, so it gives nothing away about the phrase."""
+    import hashlib
+    base = default_base()
+    name = hashlib.pbkdf2_hmac("sha256", phrase.encode("utf-8"), b"rp sync pad name", 600_000)
+    doc = "sync" + name.hex()[:24]
+    save_key(base, doc, password_key(base, doc, phrase))
+    with open(SYNC_PAD, "w") as f:
+        f.write(f"{base}/#{doc}\n")
+    return base, doc  # not remembered: the sync pad stays out of the pad list
+
+
+def sync_code(doc):
+    """A short code to compare between machines: the same code, the same sync key."""
+    return doc[4:8].upper()
+
+
+def sync_state():
+    """The running sync as {"token", "pad"}, or None. Running means its heartbeat
+    (the file's mtime, touched every second) is recent."""
+    try:
+        if time.time() - os.path.getmtime(SYNC) < 5:
+            with open(SYNC) as f:
+                return json.load(f)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def sync_loop(base, doc, token):
+    """Keep the clipboard and the pad in step until SYNC stops naming this token.
+    Last copy wins; `last` is the text both sides already hold, so nothing echoes."""
+    url = f"{base}/#{doc}"
+
+    def log(msg):
+        print(time.strftime("%H:%M:%S ") + msg, file=sys.stderr, flush=True)
+    me, pad, last, last_raw = os.path.realpath(__file__), None, clipboard(), ""
+    born = os.path.getmtime(me)
+    log(f"syncing the clipboard with {url}")
+    while True:
+        try:
+            with open(SYNC) as f:
+                if json.load(f).get("token") != token:
+                    break  # stopped, or another sync took over
+            os.utime(SYNC)
+        except (OSError, ValueError):
+            break
+        if os.path.getmtime(me) != born:  # rp was updated: carry on with the new code
+            log("rp changed; restarting")
+            os.execv(sys.executable, [sys.executable, me, "sync", "--run", token])
+        try:
+            if pad is None or not pad.usable():
+                if pad:
+                    pad.close()
+                pad, last_raw = Pad(base, doc, keepalive=True), ""
+            local = clipboard()
+            if local and local != last and len(local) <= MAX_CHARS:
+                pad.push(encrypt(base, doc, local))  # this clipboard -> the pad
+                last, last_raw = local, pad.text
+                log(f"sent {len(local)} characters")
+            elif pad.text and pad.text != last_raw:
+                last_raw = pad.text
+                remote = decrypt(base, doc, pad.text)
+                if remote != last:  # the pad -> this clipboard
+                    clipboard(remote)
+                    last = remote
+                    log(f"received {len(remote)} characters")
+        except SystemExit as e:  # decrypt's die(): log it and keep going
+            log(f"skipped: {e}")
+        except Exception as e:
+            log(f"error: {e}; retrying")
+            if pad:
+                pad.close()
+            pad = None
+            time.sleep(2)
+        time.sleep(1)
+    if pad:
+        pad.close()
+    log("sync stopped")
 
 
 def read_password(prompt):
@@ -694,6 +830,75 @@ def main():
             os.remove(key_file(base, doc))
             raise
         print(f"key set for {base}/#{doc}", file=sys.stderr)
+    elif cmd == "sync":
+        sub = pad if pad in ("on", "off", "status", "key") else None
+        if "--run" in args:  # the background sync itself: rp sync --run TOKEN
+            token = args[args.index("--run") + 1]
+            with open(SYNC) as f:
+                state = json.load(f)
+            base, doc = resolve(state["pad"])
+            sys.stderr = open(SYNC_LOG, "a", buffering=1, encoding="utf-8")
+            sync_loop(base, doc, token)
+            return
+        if sub == "status":
+            state = sync_state()
+            doc = state["pad"].rsplit("#", 1)[-1] if state else ""
+            print((f"sync on, code {sync_code(doc)}" if doc.startswith("sync") else f"sync on: {state['pad']}") if state else
+                  "sync off" if os.path.exists(SYNC_PAD) else "sync off (no sync key yet)")
+            return
+        if sub == "off":
+            state = sync_state()
+            if os.path.exists(SYNC):
+                os.remove(SYNC)  # the loop sees it within a second and stops
+            print("sync stopped" if state else "sync was off", file=sys.stderr)
+            return
+        if sub == "key" or (pad in (None, "on") and not os.path.exists(SYNC_PAD)):
+            phrase = read_password("Sync key (type the same phrase on every machine): ")
+            if len(phrase) < 12:
+                die("use a longer sync key, 12 characters or more: it is all that protects your clipboard")
+            base, doc = sync_key(phrase)
+            print(f"sync key saved; code {sync_code(doc)} (your other machines should show the same)",
+                  file=sys.stderr)
+            if sub == "key":
+                return
+        target = pad if sub is None else (args[args.index(sub) + 1] if args.index(sub) + 1 < len(args)
+                                          and not args[args.index(sub) + 1].startswith("-") else None)
+        if target is None:
+            with open(SYNC_PAD) as f:
+                target = f.read().strip()
+        base, doc = resolve(target)
+        if not pad_key(base, doc) and "--plain" not in args:
+            die(f"sync sends everything you copy, passwords too: use an encrypted pad "
+                f"(rp new --secret, or rp key {base}/#{doc}), or add --plain to allow this one")
+        decrypt(base, doc, pull(base, doc))  # fails now, not in the background, on a wrong key
+        if os.path.exists(SYNC_PAD) and open(SYNC_PAD).read().strip() != f"{base}/#{doc}":
+            remember(base, doc)
+        import secrets
+        token = secrets.token_hex(8)
+        os.makedirs(os.path.dirname(SYNC), exist_ok=True)
+        with open(SYNC, "w") as f:  # replaces any running sync: it sees another token and stops
+            json.dump({"token": token, "pad": f"{base}/#{doc}"}, f)
+        if sub == "on":
+            import subprocess
+            detach = ({"creationflags": 0x00000008 | 0x00000200 | 0x08000000} if os.name == "nt"
+                      else {"start_new_session": True})  # DETACHED_PROCESS | NEW_PROCESS_GROUP | NO_WINDOW
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "sync", "--run", token],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+            code = f", code {sync_code(doc)}" if doc.startswith("sync") else ""
+            print(f"sync on{code}: what you copy here now shows up on your other machines "
+                  f"(rp sync off stops it)", file=sys.stderr)
+            return
+        try:
+            sync_loop(base, doc, token)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            try:
+                with open(SYNC) as f:
+                    if json.load(f).get("token") == token:
+                        os.remove(SYNC)
+            except (OSError, ValueError):
+                pass
     elif cmd == "link":
         print(share_link(*resolve(pad)))
     elif cmd in ("use", "new"):

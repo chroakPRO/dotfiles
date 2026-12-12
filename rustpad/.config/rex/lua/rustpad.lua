@@ -180,11 +180,21 @@ rex.action{
 
 rex.action{
   name = "rustpad_push",
-  title = "Rustpad: Push Clipboard to Pad",
-  keywords = "rustpad pad push copy upload",
+  title = "Rustpad: Push Selection or Clipboard to Pad",
+  description = "Sends the text selected in the pane; with nothing selected, the clipboard.",
+  keywords = "rustpad pad push copy upload selection clipboard",
   run = function()
-    local clip = rex.exec({ "pbpaste" }, UTF8)
-    if not (clip and clip.ok) or clip.stdout == "" then return rp_fail("The clipboard is empty") end
+    -- Copy the selection, if any: Copy from Pane runs at once and leaves the
+    -- clipboard alone when nothing is selected, so wait briefly for a change.
+    local before = rex.exec({ "pbpaste" }, UTF8)
+    rex.client.queue("pane.copy")
+    local clip = before
+    for _ = 1, 6 do
+      rex.exec({ "sleep", "0.04" })
+      clip = rex.exec({ "pbpaste" }, UTF8)
+      if clip and before and clip.stdout ~= before.stdout then break end
+    end
+    if not (clip and clip.ok) or clip.stdout == "" then return rp_fail("Nothing selected and the clipboard is empty") end
     if not rp_have_pad() then return end
     local r = rp_run({ RP, "push" }, { stdin = clip.stdout, timeout = 30 })
     if not (r and r.ok) then return rp_fail(r and r.stderr) end
@@ -215,6 +225,40 @@ rex.action{
   description = "Switch to a new pad encrypted with a key you both know, and copy its link to send.",
   keywords = "rustpad pad new secret encrypted encrypt key password shared age create",
   run = function() if rp_new(true) then rp_sound("Glass") end end,
+}
+
+-- Show a short message in the palette (a sound alone says too little here).
+local function rp_say(text)
+  rex.ui.pick{ title = "Rustpad", items = { { id = "ok", title = text } }, timeout = 60 }
+end
+
+rex.action{
+  name = "rustpad_sync",
+  title = "Rustpad: Universal Clipboard (On/Off)",
+  description = "Copy here, paste on your other machines, and back. Same sync key on every machine.",
+  keywords = "rustpad pad sync clipboard universal share live persistent",
+  run = function()
+    local st = rex.exec({ RP, "sync", "status" })
+    local status = st and st.stdout or ""
+    if status:find("^sync on") then
+      rex.exec({ RP, "sync", "off" })
+      rp_sound("Pop")
+      return rp_say("Universal clipboard is off")
+    end
+    local stdin
+    if status:find("no sync key", 1, true) then
+      local key = rex.ui.input{ title = "Universal clipboard: sync key",
+        placeholder = "Make up a phrase, e.g. 4 random words. Type the same on your other machines.",
+        confirm = "Turn on" }
+      if key == nil or key == "" then return end
+      stdin = key .. "\n"
+    end
+    local r = rex.exec({ RP, "sync", "on" }, { stdin = stdin, timeout = 30 })
+    if not (r and r.ok) then return rp_fail(r and r.stderr) end
+    rp_sound("Glass")
+    local code = (r.stderr or ""):match("code (%w+)")
+    rp_say("Universal clipboard is on" .. (code and ("  ·  code " .. code .. " (same on every machine)") or ""))
+  end,
 }
 
 rex.action{
