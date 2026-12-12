@@ -257,6 +257,12 @@ def win_clipboard(text=None):
         u32.CloseClipboard()
 
 
+def sync_phrase(phrase):
+    """The sync key as rp uses it: capitals and extra spaces don't matter, so
+    "Blue  Tractor" on one machine and "blue tractor" on another match."""
+    return " ".join(phrase.lower().split())
+
+
 def sync_key(phrase):
     """The sync pad and its key from the sync key: the same phrase gives every
     machine the same pad, without sending a link. The pad's name comes from its
@@ -895,13 +901,18 @@ def main():
             print("sync stopped" if state else "sync was off", file=sys.stderr)
             return
         if sub == "key" or (pad in (None, "on") and not os.path.exists(SYNC_PAD)):
-            phrase = read_password("Sync key (type the same phrase on every machine): ")
+            # Shown while typing, unlike other keys: it has to match exactly on every
+            # machine, and a typo you can't see means machines that never meet.
+            print("Sync key: the same phrase on every machine (capitals and spaces don't matter).",
+                  file=sys.stderr)
+            print("Sync key: ", end="", file=sys.stderr, flush=True)
+            phrase = sync_phrase(sys.stdin.readline())
             if len(phrase) < 12:
                 die(f"that sync key has {len(phrase)} characters; use 12 or more (e.g. 4 random words): "
                     "it is all that protects your clipboard")
             base, doc = sync_key(phrase)
-            print(f"sync key saved; code {sync_code(doc)} (your other machines should show the same)",
-                  file=sys.stderr)
+            print(f"\n  Code: {sync_code(doc)}\n\n  Your other machines must show this same code. "
+                  "If one doesn't, its sync key is typed differently.\n", file=sys.stderr)
             if sub == "key":
                 return
         target = pad if sub is None else (args[args.index(sub) + 1] if args.index(sub) + 1 < len(args)
