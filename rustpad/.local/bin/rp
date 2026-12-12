@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""rp: copy text to and from a Rustpad document.
+
+  rp use <pad>     remember a default pad (https://rustpad.io/#abc, or just abc)
+  rp pull [pad]    print the pad's text
+  rp push [pad]    replace the pad's text with stdin
+  rp delete [pad]  empty the pad's text
+  rp delete all    empty every pad rp has used (asks first; -y skips)
+  rp pads          list the pads rp has used; * marks the current one
+  rp stop          stop the background helper (it starts again when needed)
+
+rp keeps a background helper connected to the pads you use, so a pull is
+answered from memory and a push waits for one server round trip. If the
+helper can't start, rp talks to the server directly.
+
+Rustpad has no real delete: an emptied pad's old text stays in its edit
+history on the server until the pad expires, a day after anyone last opened it.
+
+A bare id uses $RUSTPAD_URL (default https://rustpad.io).
+"""
+import base64, json, os, socket, ssl, struct, sys, threading, time, urllib.parse
+
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rp", "pad")
+HISTORY = os.path.join(os.path.dirname(CONFIG), "pads")  # every pad rp has used
+SOCK = os.path.join(os.path.dirname(CONFIG), "helper.sock")  # the background helper
+MAX_CHARS = 256 * 1024  # the server rejects a document longer than this
+HELPER_IDLE = 12 * 3600  # the helper exits after this long without a request
+PING_EVERY = 10  # seconds; also how the helper notices a dead connection
+STALE_AFTER = 25  # seconds without hearing from the server before a pad is reconnected
+
+
+def die(msg):
+    print(f"rp: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def resolve(pad):
+    """(base URL, document id) from a pad URL, a bare id, or the saved default."""
+    if not pad:
+        try:
+            pad = open(CONFIG).read().strip()
+        except FileNotFoundError:
+            die("no pad given; set one with: rp use <pad-url>")
+    if "://" not in pad:
+        return os.environ.get("RUSTPAD_URL", "https://rustpad.io").rstrip("/"), pad
+    u = urllib.parse.urlsplit(pad)
+    if not u.fragment:
+        die(f"no document id after # in {pad}")
+    return f"{u.scheme}://{u.netloc}{u.path.rstrip('/')}", u.fragment
+
+
+def remember(base, doc):
+    """Add a pad to the list rp delete all works through."""
+    url = f"{base}/#{doc}"
+    if url not in known_pads():
+        os.makedirs(os.path.dirname(HISTORY), exist_ok=True)
+        with open(HISTORY, "a") as f:
+            f.write(url + "\n")
+
+
+def current_pad():
+    """The saved default pad as base/#id, or None."""
+    try:
+        pad = open(CONFIG).read().strip()
+    except FileNotFoundError:
+        return None
+    return "{}/#{}".format(*resolve(pad)) if pad else None
+
+
+def known_pads():
+    """Pads rp has used, plus the saved default (set before rp kept a list)."""
+    try:
+        pads = [line.strip() for line in open(HISTORY) if line.strip()]
+    except FileNotFoundError:
+        pads = []
+    cur = current_pad()
+    return pads + [cur] if cur and cur not in pads else pads
+
+
+def connect(u):
+    """A socket to the URL's host, wrapped in TLS for https and wss."""
+    secure = u.scheme in ("https", "wss")
+    sock = socket.create_connection((u.hostname, u.port or (443 if secure else 80)), timeout=15)
+    return ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname) if secure else sock
+
+
+def http_text(base, doc):
+    """The pad's text over plain HTTP/1.1: urllib.request alone takes ~100 ms to import."""
+    url = f"{base}/api/text/{urllib.parse.quote(doc, safe='')}"
+    try:
+        u = urllib.parse.urlsplit(url)
+        sock = connect(u)
+        sock.sendall(f"GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nConnection: close\r\n\r\n".encode())
+        data = b""
+        while chunk := sock.recv(65536):
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        status = head.split(b"\r\n", 1)[0].decode(errors="replace")
+        if status.split(" ")[1:2] != ["200"]:
+            raise OSError(status)
+        if b"transfer-encoding: chunked" in head.lower():
+            out = b""
+            while True:
+                size, _, body = body.partition(b"\r\n")
+                n = int(size.split(b";")[0], 16)
+                if n == 0:
+                    break
+                out, body = out + body[:n], body[n + 2:]
+            body = out
+        return body.decode("utf-8")
+    except (OSError, ValueError, IndexError) as e:
+        raise OSError(f"cannot read {url}: {e}")
+
+
+class WebSocket:
+    """Just enough of RFC 6455 for Rustpad: text frames, client masking, ping, close."""
+
+    def __init__(self, url):
+        u = urllib.parse.urlsplit(url)
+        sock = connect(u)
+        self.sock, self.buf, self.send_lock = sock, b"", threading.Lock()
+        self.last_heard = time.time()
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                      "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self.buf:
+            self._fill()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise OSError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
+
+    def _fill(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise EOFError("connection closed by server")
+        self.buf += chunk
+
+    def _take(self, n):
+        while len(self.buf) < n:
+            self._fill()
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _frame(self, opcode, data):
+        mask, n = os.urandom(4), len(data)
+        head = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else
+                                         struct.pack("!BH", 0xFE, n) if n < 65536 else struct.pack("!BQ", 0xFF, n))
+        with self.send_lock:
+            self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def send(self, text):
+        self._frame(0x1, text.encode())
+
+    def ping(self):
+        self._frame(0x9, b"")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def recv(self, timeout):
+        """The next text message, or None if nothing arrives within timeout seconds."""
+        message = b""
+        while True:
+            if not self.buf:
+                self.sock.settimeout(timeout)
+                try:
+                    self._fill()
+                except socket.timeout:
+                    return None
+                self.sock.settimeout(15)
+            b0, b1 = self._take(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = struct.unpack("!H", self._take(2))[0]
+            elif n == 127:
+                n = struct.unpack("!Q", self._take(8))[0]
+            payload = self._take(n)
+            self.last_heard = time.time()
+            op = b0 & 0x0F
+            if op == 0x8:
+                raise EOFError("connection closed by server")
+            if op == 0x9:
+                self._frame(0xA, payload)
+            elif op in (0x1, 0x0):
+                message += payload
+                if b0 & 0x80:
+                    return message.decode("utf-8")
+
+
+def apply(text, operation):
+    """Apply one Rustpad operation. Lengths count code points, as Python str does."""
+    out, i = [], 0
+    for part in operation:
+        if isinstance(part, str):
+            out.append(part)
+        elif part >= 0:
+            out.append(text[i:i + part]); i += part
+        else:
+            i -= part
+    return "".join(out) + text[i:]
+
+
+class Pad:
+    """A live connection to one pad. A reader thread applies every edit the server
+    sends, including our own once it confirms them, so text is always the server's."""
+
+    def __init__(self, base, doc, keepalive=False):
+        ws_base = "ws" + base[len("http"):]
+        self.ws = WebSocket(f"{ws_base}/api/socket/{urllib.parse.quote(doc, safe='')}")
+        self.cond, self.push_lock = threading.Condition(), threading.Lock()
+        self.text, self.revision, self.confirmed, self.dead = "", 0, 0, None
+        msg = self.ws.recv(15)
+        if msg is None or "Identity" not in json.loads(msg):
+            raise OSError("server sent no identity")
+        self.me, self.keepalive = json.loads(msg)["Identity"], keepalive
+        self.synced = False
+        threading.Thread(target=self._read, daemon=True).start()
+        # The whole history follows Identity in the same burst, as one History
+        # message; if nothing comes soon the pad has never been edited.
+        with self.cond:
+            self.cond.wait_for(lambda: self.synced or self.dead, timeout=0.3)
+            self.synced = True
+
+    def _read(self):
+        try:
+            while True:
+                msg = self.ws.recv(PING_EVERY)
+                if msg is None:
+                    if not self.keepalive:
+                        continue
+                    self.ws.ping()
+                    continue
+                m = json.loads(msg)
+                if "History" in m:
+                    with self.cond:
+                        for op in m["History"]["operations"]:
+                            self.text = apply(self.text, op["operation"])
+                            self.revision += 1
+                            self.confirmed += op["id"] == self.me
+                        self.synced = True
+                        self.cond.notify_all()
+        except Exception as e:  # any failure ends this connection; the helper makes a new one
+            with self.cond:
+                self.dead = str(e) or type(e).__name__
+                self.cond.notify_all()
+
+    def usable(self):
+        return not self.dead and time.time() - self.ws.last_heard < STALE_AFTER
+
+    def push(self, new, timeout=15):
+        with self.push_lock, self.cond:
+            if self.dead:
+                raise OSError(self.dead)
+            if self.text == new:
+                return
+            target = self.confirmed + 1
+            operation = ([-len(self.text)] if self.text else []) + ([new] if new else [])
+            self.ws.send(json.dumps({"Edit": {"revision": self.revision, "operation": operation}}))
+            self.cond.wait_for(lambda: self.confirmed >= target or self.dead, timeout=timeout)
+            if self.confirmed < target:
+                self.dead = self.dead or "server did not confirm the edit"
+                raise OSError(self.dead)
+
+    def close(self):
+        self.dead = self.dead or "closed"
+        self.ws.close()
+
+
+# ---------- background helper ----------
+
+def helper():
+    """Serve pull and push over a Unix socket, keeping one connection per pad."""
+    try:
+        probe = socket.socket(socket.AF_UNIX)
+        probe.connect(SOCK)
+        return  # another helper is already running
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(SOCK), exist_ok=True)
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(SOCK)
+    server.listen(16)
+    server.settimeout(60)
+    ours, last_request = os.stat(SOCK).st_ino, [time.time()]
+    script, pads, lock = os.path.realpath(__file__), {}, threading.Lock()
+    started = os.path.getmtime(script)
+
+    opening = {}  # one lock per pad, so parallel requests share one connection
+
+    def pad_for(base, doc):
+        key = f"{base}/#{doc}"
+        with lock:
+            key_lock = opening.setdefault(key, threading.Lock())
+        with key_lock:
+            pad = pads.get(key)
+            if pad and pad.usable():
+                return pad
+            if pad:
+                pad.close()
+            pad = pads[key] = Pad(base, doc, keepalive=True)
+            return pad
+
+    def handle(conn):
+        reply = {"ok": True}
+        try:
+            req = json.loads(read_line(conn))
+            if req["cmd"] == "stop":
+                send_line(conn, reply)
+                os._exit(0)
+            if req["cmd"] == "status":
+                with lock:
+                    reply["pads"] = [k for k, p in pads.items() if p.usable()]
+                reply["pid"] = os.getpid()
+            else:
+                pad = pad_for(req["base"], req["doc"])
+                if req["cmd"] == "pull":
+                    with pad.cond:
+                        reply["text"] = pad.text
+                else:
+                    try:
+                        pad.push(req["text"], timeout=5)
+                    except OSError:
+                        # A connection can die without the helper noticing yet:
+                        # retry once on a fresh one. Pushing the same text twice is harmless.
+                        pad_for(req["base"], req["doc"]).push(req["text"])
+        except Exception as e:
+            reply = {"ok": False, "error": str(e) or type(e).__name__}
+        try:
+            send_line(conn, reply)
+        finally:
+            conn.close()
+        # Exit after answering when rp was updated, so the next call runs the new code.
+        if os.path.exists(script) and os.path.getmtime(script) != started:
+            os._exit(0)
+
+    while True:
+        try:
+            conn, _ = server.accept()
+        except socket.timeout:
+            try:
+                replaced = os.stat(SOCK).st_ino != ours  # another helper took over
+            except FileNotFoundError:
+                replaced = True
+            if replaced:
+                return
+            if time.time() - last_request[0] > HELPER_IDLE:
+                break
+            continue
+        last_request[0] = time.time()
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+    os.unlink(SOCK)
+
+
+def read_line(sock):
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = sock.recv(1 << 20)
+        if not chunk:
+            break
+        data += chunk
+    return data.decode("utf-8")
+
+
+def send_line(sock, obj):
+    sock.sendall(json.dumps(obj).encode("utf-8") + b"\n")
+
+
+def ask_helper(req, start=True):
+    """The helper's reply, starting it if needed, or None if it can't be reached."""
+    for attempt in range(2):
+        try:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.settimeout(60)
+            sock.connect(SOCK)
+            send_line(sock, req)
+            line = read_line(sock)
+            return json.loads(line) if line else None
+        except (FileNotFoundError, ConnectionRefusedError):
+            if attempt or not start:
+                return None
+            import subprocess
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "helper"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            for _ in range(40):  # wait up to 2 s for it to listen
+                time.sleep(0.05)
+                if os.path.exists(SOCK):
+                    break
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def pull(base, doc):
+    reply = ask_helper({"cmd": "pull", "base": base, "doc": doc})
+    if reply and reply["ok"]:
+        return reply["text"]
+    try:
+        return http_text(base, doc)
+    except OSError as e:
+        die(reply["error"] if reply else str(e))
+
+
+def push(base, doc, new):
+    if len(new) > MAX_CHARS:
+        die(f"text is {len(new)} characters; Rustpad allows at most {MAX_CHARS}")
+    reply = ask_helper({"cmd": "push", "base": base, "doc": doc, "text": new})
+    if reply and reply["ok"]:
+        return len(new)
+    if reply:
+        die(f"cannot write {base}/#{doc}: {reply['error']}")
+    try:  # no helper: one connection just for this push
+        pad = Pad(base, doc)
+        pad.push(new)
+        pad.close()
+        return len(new)
+    except (OSError, EOFError) as e:
+        die(f"cannot write {base}/#{doc}: {e}")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        status = ask_helper({"cmd": "status"}, start=False)
+        print(f"current pad: {current_pad() or 'none (set one with: rp use <pad>)'}")
+        print(f"helper: running, connected to {len(status['pads'])} pad(s)\n" if status and status["ok"]
+              else "helper: not running (starts on the next pull or push)\n")
+        print(__doc__.strip()); return
+    cmd, pad = args[0], (args[1] if len(args) > 1 else None)
+    if cmd == "helper":
+        helper()
+    elif cmd == "stop":
+        print("helper stopped" if ask_helper({"cmd": "stop"}, start=False) else "helper was not running", file=sys.stderr)
+    elif cmd == "use":
+        if not pad:
+            die("usage: rp use <pad-url>")
+        base, doc = resolve(pad)
+        remember(base, doc)
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w") as f:
+            f.write(pad.strip() + "\n")
+        print(f"default pad: {base}/#{doc}")
+    elif cmd == "pull":
+        base, doc = resolve(pad)
+        text = pull(base, doc)
+        remember(base, doc)
+        sys.stdout.buffer.write(text.encode("utf-8"))
+    elif cmd == "push":
+        base, doc = resolve(pad)
+        n = push(base, doc, sys.stdin.buffer.read().decode("utf-8"))
+        remember(base, doc)
+        print(f"pushed {n} characters to {base}/#{doc}", file=sys.stderr)
+    elif cmd == "pads":
+        pads, cur = known_pads(), current_pad()
+        if not pads:
+            die("rp has not used any pads yet")
+        for url in pads:
+            print(f"* {url}   (current)" if url == cur else f"  {url}")
+    elif cmd == "delete" and pad == "all":
+        pads = known_pads()
+        if not pads:
+            die("rp has not used any pads yet")
+        if "-y" not in args:
+            print("This empties:\n  " + "\n  ".join(pads), file=sys.stderr)
+            if not sys.stdin.isatty():
+                die("not asking without a terminal; add -y to go ahead")
+            if input("Empty all of them? [y/N] ").strip().lower() not in ("y", "yes"):
+                die("nothing deleted")
+        failed = []
+
+        def empty(url):
+            try:
+                push(*resolve(url), "")
+                print(f"emptied {url}", file=sys.stderr)
+            except SystemExit:
+                failed.append(url)
+        threads = [threading.Thread(target=empty, args=(url,)) for url in pads]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if failed:
+            die(f"{len(failed)} of {len(pads)} pads could not be emptied")
+    elif cmd == "delete":
+        base, doc = resolve(pad)
+        push(base, doc, "")
+        remember(base, doc)
+        print(f"emptied {base}/#{doc}", file=sys.stderr)
+    else:
+        die(f"unknown command {cmd!r}; try rp --help")
+
+
+if __name__ == "__main__":
+    main()

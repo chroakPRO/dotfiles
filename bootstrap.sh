@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # ---- which packages to stow ----
-PACKAGES=(zsh nvim tmux)                               # common to all OSes
-MAC_PACKAGES=(ghostty aerospace yabai skhd)           # macOS-only packages
-LINUX_PACKAGES=()                  # linux-only packages (add later if needed)
+PACKAGES=(zsh nvim tmux rustpad)                       # common to all OSes
+MAC_PACKAGES=(ghostty aerospace yabai skhd rex)       # macOS-only packages
+LINUX_PACKAGES=(hypr)                                  # Linux/Omarchy-only packages
+NO_FOLD_PACKAGES=(rex rustpad)  # link files one by one: ~/.config/rex also holds backups and tool-made files
 # --------------------------------
 
 OS="$(uname -s)"               # "Linux" or "Darwin"
@@ -148,7 +149,9 @@ stow_tree() {
   local base="$1"; shift
   [ "$#" -eq 0 ] && return 0
   for pkg in "$@"; do
-    [ -d "$base/$pkg" ] && stow -v -d "$base" -t "$HOME" "$pkg"
+    local fold=()
+    [[ " ${NO_FOLD_PACKAGES[*]} " == *" $pkg "* ]] && fold=(--no-folding)
+    [ -d "$base/$pkg" ] && stow -v "${fold[@]}" -d "$base" -t "$HOME" "$pkg"
   done
 }
 

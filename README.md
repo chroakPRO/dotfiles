@@ -9,8 +9,9 @@ Supports macOS + Linux, OS/host overlays, and safe backups of existing files.
 * `Makefile` – convenience targets (`install`, `restow`, `unstow`)
 * Packages (symlinked into `$HOME`):
 
-  * `zsh/`, `nvim/`, `tmux/`
-  * macOS only: `ghostty/`, `aerospace/`, `yabai/`, `skhd/`
+  * `zsh/`, `nvim/`, `tmux/`, `rustpad/`
+  * macOS only: `ghostty/`, `aerospace/`, `yabai/`, `skhd/`, `rex/`
+  * Linux/Omarchy only: `hypr/`
 * Optional overlays:
 
   * `os/Darwin/…`, `os/Linux/…`
@@ -48,6 +49,11 @@ What this does:
    * macOS: `~/.config/aerospace/aerospace.toml -> ~/dotfiles/aerospace/.config/aerospace/aerospace.toml`
    * macOS: `~/.yabairc -> ~/dotfiles/yabai/.yabairc`
    * macOS: `~/.config/skhd/skhdrc -> ~/dotfiles/skhd/.config/skhd/skhdrc`
+   * macOS: `~/.config/rex/{init.lua,lua/config/lazy.lua,rexweb/init.lua}` -> `~/dotfiles/rex/.config/rex/…` (linked file by file, so Rex's backups stay out of the repo)
+   * `~/.local/bin/rp -> ~/dotfiles/rustpad/.local/bin/rp` (Rustpad copy/paste CLI)
+   * `~/.config/rex/lua/rustpad.lua -> ~/dotfiles/rustpad/.config/rex/lua/rustpad.lua` (Rex keys ⇧⌘Y/U/I, loaded from Rex's `init.lua`)
+   * Linux/Omarchy: `~/.config/hypr/bindings.conf -> ~/dotfiles/hypr/.config/hypr/bindings.conf`
+   * Linux/Omarchy: `~/.config/hypr/input.conf -> ~/dotfiles/hypr/.config/hypr/input.conf`
 4. Applies `os/<OS>/…` and `hosts/<hostname>/…` overlays if present.
 
 ---
@@ -79,6 +85,10 @@ ghostty/Library/Application Support/com.mitchellh.ghostty/config   # macOS only
 aerospace/.config/aerospace/aerospace.toml                         # macOS only
 yabai/.yabairc                                                     # macOS only
 skhd/.config/skhd/skhdrc                                           # macOS only
+rex/.config/rex/init.lua                                           # macOS only: Rex keys, sshpick, md-viewer, rexweb, lazy.rex
+rustpad/.local/bin/rp                                              # `rp push|pull|delete|pads|use` (run `rp` for help)
+rustpad/.config/rex/lua/rustpad.lua                                # Rex keys for rp
+hypr/.config/hypr/{bindings,input}.conf                            # Linux/Omarchy only
 ```
 
 Stow will link each package’s contents into `$HOME`.
