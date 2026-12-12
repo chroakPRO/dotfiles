@@ -900,6 +900,7 @@ def main():
                 os.remove(SYNC)  # the loop sees it within a second and stops
             print("sync stopped" if state else "sync was off", file=sys.stderr)
             return
+        target = None
         if sub == "key" or (pad in (None, "on") and not os.path.exists(SYNC_PAD)):
             # Shown while typing, unlike other keys: it has to match exactly on every
             # machine, and a typo you can't see means machines that never meet.
@@ -913,8 +914,13 @@ def main():
             print(f"\n  Code: {sync_code(doc)}\n\n  Your other machines must show this same code. "
                   "If one doesn't, its sync key is typed differently.\n", file=sys.stderr)
             if sub == "key":
-                return
-        target = pad if sub is None else (args[args.index(sub) + 1] if args.index(sub) + 1 < len(args)
+                running = sync_state()
+                if not running or running["pad"] == f"{base}/#{doc}":
+                    return
+                print("switching the running sync to the new key", file=sys.stderr)
+                sub, target = "on", f"{base}/#{doc}"
+        if target is None:
+            target = pad if sub is None else (args[args.index(sub) + 1] if args.index(sub) + 1 < len(args)
                                           and not args[args.index(sub) + 1].startswith("-") else None)
         if target is None:
             with open(SYNC_PAD) as f:
