@@ -907,9 +907,8 @@ def main():
                   file=sys.stderr)
             print("Sync key: ", end="", file=sys.stderr, flush=True)
             phrase = sync_phrase(sys.stdin.readline())
-            if len(phrase) < 12:
-                die(f"that sync key has {len(phrase)} characters; use 12 or more (e.g. 4 random words): "
-                    "it is all that protects your clipboard")
+            if not phrase:
+                die("no sync key given")
             base, doc = sync_key(phrase)
             print(f"\n  Code: {sync_code(doc)}\n\n  Your other machines must show this same code. "
                   "If one doesn't, its sync key is typed differently.\n", file=sys.stderr)
