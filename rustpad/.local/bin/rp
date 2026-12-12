@@ -6,8 +6,8 @@
   rp key [pad]     set the shared key of an encrypted pad (asks; or reads stdin)
   rp link [pad]    print the link to share (the secret link for an encrypted pad)
   rp use <pad>     remember a default pad (https://rustpad.io/#abc, or just abc)
-  rp pull [pad]    print the pad's text
-  rp push [pad]    replace the pad's text with stdin
+  rp pull [pad]    print the pad's text (--clip: put it on the clipboard)
+  rp push [pad]    replace the pad's text with stdin (--clip: with the clipboard)
   rp delete [pad]  empty the pad's text; unless pinned, also drop it from the list
   rp delete all    the same for every pad, the current one too (asks first; -y skips)
   rp pin [pad]     keep a pad in the list when it is deleted (rp unpin undoes it)
@@ -80,7 +80,9 @@ def key_file(base, doc):
 
 
 def save_key(base, doc, key):
-    os.makedirs(KEYS, mode=0o700, exist_ok=True)
+    # On Windows, Python turns 0o700 into an access list that can lock out the same
+    # user in another logon (a Rex or SSH session); the profile is private already.
+    os.makedirs(KEYS, exist_ok=True) if os.name == "nt" else os.makedirs(KEYS, mode=0o700, exist_ok=True)
     fd = os.open(key_file(base, doc), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(key + "\n")
@@ -99,6 +101,8 @@ AGE_SHA256 = {  # the official release archives, as GitHub lists them
     "darwin-amd64": "1d1e4bc66e1427edad7739ae7616157de0e79db8b6d2a1497d7d9925fb06a539",
     "linux-amd64": "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10",
     "linux-arm64": "6b8dc4333c53a5a57c9e5834e3a48f92605d7154014cd07269ff3327db5d37f4",
+    "windows-amd64": "f48d8f8f9ebe903ab5027ed067652f2cc1db94bc206976430133b905dcd8e8c7",
+    "windows-arm64": "fae351336c8d5f30f93cc3ccdec16d1ed7851d68cdd6656d41955cc31a447c9d",
 }
 
 
@@ -106,16 +110,18 @@ def find_age():
     """The age binary: on PATH, in the usual places (Rex runs rp with a short PATH),
     or downloaded once into AGE_HOME from the official release."""
     import shutil
-    for path in (shutil.which("age"), "/opt/homebrew/bin/age", "/usr/local/bin/age", os.path.join(AGE_HOME, "age")):
-        if path and os.access(path, os.X_OK):
+    exe = "age.exe" if os.name == "nt" else "age"
+    for path in (shutil.which("age"), "/opt/homebrew/bin/age", "/usr/local/bin/age", os.path.join(AGE_HOME, exe)):
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    import hashlib, io, platform, tarfile, urllib.request
+    import hashlib, io, platform, tarfile, urllib.request, zipfile
     system = platform.system().lower()
     machine = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower())
     target = f"{system}-{machine}"
     if target not in AGE_SHA256:
         die(f"encryption needs age, and there is no download for {target}: install age yourself")
-    url = f"https://github.com/FiloSottile/age/releases/download/{AGE_VERSION}/age-{AGE_VERSION}-{target}.tar.gz"
+    ext = "zip" if system == "windows" else "tar.gz"
+    url = f"https://github.com/FiloSottile/age/releases/download/{AGE_VERSION}/age-{AGE_VERSION}-{target}.{ext}"
     print(f"rp: installing age {AGE_VERSION} for encryption (one time) …", file=sys.stderr)
     try:
         data = urllib.request.urlopen(url, timeout=60).read()
@@ -124,12 +130,16 @@ def find_age():
     if hashlib.sha256(data).hexdigest() != AGE_SHA256[target]:
         die("the age download did not match its known checksum; not installed")
     os.makedirs(AGE_HOME, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-        member = archive.getmember("age/age")
-        with open(os.path.join(AGE_HOME, "age"), "wb") as out:
-            out.write(archive.extractfile(member).read())
-    os.chmod(os.path.join(AGE_HOME, "age"), 0o755)
-    return os.path.join(AGE_HOME, "age")
+    if ext == "zip":
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            binary = archive.read(f"age/{exe}")
+    else:
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            binary = archive.extractfile(archive.getmember("age/age")).read()
+    with open(os.path.join(AGE_HOME, exe), "wb") as out:
+        out.write(binary)
+    os.chmod(os.path.join(AGE_HOME, exe), 0o755)
+    return os.path.join(AGE_HOME, exe)
 
 
 def run_age(args, data):
@@ -173,6 +183,30 @@ def password_key(base, doc, password):
     import hashlib
     raw = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), f"rp pad key {base}/#{doc}".encode(), 600_000)
     return age_secret_key(raw)
+
+
+def clipboard(text=None):
+    """Read the clipboard, or set it to text. UTF-8 all the way: a PowerShell or
+    terminal pipe can mangle non-ASCII text, the clipboard path does not."""
+    import subprocess
+    if sys.platform == "darwin":
+        env = {**os.environ, "LANG": "en_US.UTF-8"}
+        if text is None:
+            return subprocess.run(["pbpaste"], capture_output=True, env=env).stdout.decode("utf-8")
+        subprocess.run(["pbcopy"], input=text.encode("utf-8"), env=env, check=True)
+    elif os.name == "nt":
+        import base64
+        ps = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+        if text is None:  # base64 of the UTF-8 bytes, so no code page gets in the way
+            out = subprocess.run(ps + ["$t = Get-Clipboard -Raw; if ($t) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }"],
+                                 capture_output=True, text=True).stdout.strip()
+            return base64.b64decode(out).decode("utf-8") if out else ""
+        encoded = base64.b64encode(text.encode("utf-8")).decode()
+        subprocess.run(ps + [f"Set-Clipboard -Value ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))"],
+                       check=True, capture_output=True)
+    else:
+        die("--clip works on macOS and Windows; pipe the text instead")
+    return text
 
 
 def read_password(prompt):
@@ -578,6 +612,8 @@ def send_line(sock, obj):
 
 def ask_helper(req, start=True):
     """The helper's reply, starting it if needed, or None if it can't be reached."""
+    if not hasattr(socket, "AF_UNIX"):  # Windows Python: no helper, talk to the server directly
+        return None
     for attempt in range(2):
         try:
             sock = socket.socket(socket.AF_UNIX)
@@ -620,13 +656,15 @@ def push(base, doc, new):
         return len(new)
     if reply:
         die(f"cannot write {base}/#{doc}: {reply['error']}")
-    try:  # no helper: one connection just for this push
-        pad = Pad(base, doc)
-        pad.push(new)
-        pad.close()
-        return len(new)
-    except (OSError, EOFError) as e:
-        die(f"cannot write {base}/#{doc}: {e}")
+    for attempt in range(2):  # no helper (Windows): one connection just for this push
+        try:
+            pad = Pad(base, doc)
+            pad.push(new)  # a retry after a lost confirmation finds the text already there
+            pad.close()
+            return len(new)
+        except (OSError, EOFError) as e:
+            if attempt:
+                die(f"cannot write {base}/#{doc}: {e}")
 
 
 def main():
@@ -637,7 +675,8 @@ def main():
         print(f"helper: running, connected to {len(status['pads'])} pad(s)\n" if status and status["ok"]
               else "helper: not running (starts on the next pull or push)\n")
         print(__doc__.strip()); return
-    cmd, pad = args[0], (args[1] if len(args) > 1 else None)
+    words = [a for a in args if not a.startswith("-")]  # flags (--clip, -y, ...) aren't pads
+    cmd, pad = args[0], (words[1] if len(words) > 1 else None)
     if cmd == "helper":
         helper()
     elif cmd == "stop":
@@ -692,10 +731,14 @@ def main():
         base, doc = resolve(pad)
         text = decrypt(base, doc, pull(base, doc))
         remember(base, doc)
-        sys.stdout.buffer.write(text.encode("utf-8"))
+        if "--clip" in args:
+            clipboard(text)
+            print(f"copied {len(text)} characters from {base}/#{doc} to the clipboard", file=sys.stderr)
+        else:
+            sys.stdout.buffer.write(text.encode("utf-8"))
     elif cmd == "push":
         base, doc = resolve(pad)
-        text = sys.stdin.buffer.read().decode("utf-8")
+        text = clipboard() if "--clip" in args else sys.stdin.buffer.read().decode("utf-8")
         if not pad_key(base, doc):
             decrypt(base, doc, pull(base, doc))  # dies with "key needed" if the pad is encrypted
         push(base, doc, encrypt(base, doc, text))
