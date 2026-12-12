@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """rp: copy text to and from a Rustpad document.
 
+  rp new           make a pad with a random, unguessable name, use it, print its link
+  rp new --secret  same, plus an encryption key: prints a secret link rp:<pad>:<key>
+  rp link [pad]    print the link to share (the secret link for an encrypted pad)
   rp use <pad>     remember a default pad (https://rustpad.io/#abc, or just abc)
   rp pull [pad]    print the pad's text
   rp push [pad]    replace the pad's text with stdin
@@ -13,6 +16,11 @@ rp keeps a background helper connected to the pads you use, so a pull is
 answered from memory and a push waits for one server round trip. If the
 helper can't start, rp talks to the server directly.
 
+Encrypted pads: give the other side the secret link once (rp use <secret link>);
+after that push and pull encrypt and decrypt with age on their own, and the
+server and anyone else with the plain link see only ciphertext. Needs age
+installed (brew install age, apt install age).
+
 Rustpad has no real delete: an emptied pad's old text stays in its edit
 history on the server until the pad expires, a day after anyone last opened it.
 
@@ -23,6 +31,7 @@ import base64, json, os, socket, ssl, struct, sys, threading, time, urllib.parse
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rp", "pad")
 HISTORY = os.path.join(os.path.dirname(CONFIG), "pads")  # every pad rp has used
 SOCK = os.path.join(os.path.dirname(CONFIG), "helper.sock")  # the background helper
+KEYS = os.path.join(os.path.dirname(CONFIG), "keys")  # one age key file per encrypted pad
 MAX_CHARS = 256 * 1024  # the server rejects a document longer than this
 HELPER_IDLE = 12 * 3600  # the helper exits after this long without a request
 PING_EVERY = 10  # seconds; also how the helper notices a dead connection
@@ -34,19 +43,83 @@ def die(msg):
     sys.exit(1)
 
 
+def default_base():
+    return os.environ.get("RUSTPAD_URL", "https://rustpad.io").rstrip("/")
+
+
 def resolve(pad):
-    """(base URL, document id) from a pad URL, a bare id, or the saved default."""
+    """(base URL, document id) from a pad URL, a bare id, a secret link, or the saved
+    default. A secret link's key is saved, so later commands encrypt on their own."""
     if not pad:
         try:
             pad = open(CONFIG).read().strip()
         except FileNotFoundError:
             die("no pad given; set one with: rp use <pad-url>")
+    if pad.startswith("rp:"):
+        rest, _, key = pad[3:].rpartition(":")
+        if not (rest and key.startswith("AGE-SECRET-KEY-")):
+            die("a secret link looks like rp:<pad>:AGE-SECRET-KEY-…")
+        base, doc = resolve(rest)
+        save_key(base, doc, key)
+        return base, doc
     if "://" not in pad:
-        return os.environ.get("RUSTPAD_URL", "https://rustpad.io").rstrip("/"), pad
+        return default_base(), pad
     u = urllib.parse.urlsplit(pad)
     if not u.fragment:
         die(f"no document id after # in {pad}")
     return f"{u.scheme}://{u.netloc}{u.path.rstrip('/')}", u.fragment
+
+
+def key_file(base, doc):
+    import hashlib
+    return os.path.join(KEYS, hashlib.sha256(f"{base}/#{doc}".encode()).hexdigest()[:24] + ".key")
+
+
+def save_key(base, doc, key):
+    os.makedirs(KEYS, mode=0o700, exist_ok=True)
+    fd = os.open(key_file(base, doc), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(key + "\n")
+
+
+def pad_key(base, doc):
+    """The pad's key file, or None for a plain pad."""
+    path = key_file(base, doc)
+    return path if os.path.exists(path) else None
+
+
+def run_age(args, data):
+    import subprocess
+    try:
+        r = subprocess.run(args, input=data, capture_output=True)
+    except FileNotFoundError:
+        die(f"this pad is encrypted and needs {args[0]}: brew install age (macOS) or apt install age")
+    if r.returncode:
+        die(f"{args[0]}: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout.decode("utf-8")
+
+
+def encrypt(base, doc, text):
+    key = pad_key(base, doc)
+    return run_age(["age", "-e", "-a", "-i", key], text.encode("utf-8")) if key and text else text
+
+
+def decrypt(base, doc, text):
+    key = pad_key(base, doc)
+    if not key or not text:
+        return text
+    if not text.lstrip().startswith("-----BEGIN AGE ENCRYPTED FILE-----"):
+        die("this pad is encrypted but holds unencrypted text: someone wrote to it without the key")
+    return run_age(["age", "-d", "-i", key], text.encode("utf-8"))
+
+
+def share_link(base, doc):
+    """The link to give the other side: the secret link if the pad is encrypted."""
+    key = pad_key(base, doc)
+    if not key:
+        return f"{base}/#{doc}"
+    pad = doc if base == default_base() else f"{base}/#{doc}"
+    return f"rp:{pad}:{open(key).read().strip()}"
 
 
 def remember(base, doc):
@@ -439,31 +512,54 @@ def main():
         helper()
     elif cmd == "stop":
         print("helper stopped" if ask_helper({"cmd": "stop"}, start=False) else "helper was not running", file=sys.stderr)
-    elif cmd == "use":
+    elif cmd == "link":
+        print(share_link(*resolve(pad)))
+    elif cmd in ("use", "new"):
+        secret = cmd == "new" and "--secret" in args
+        if cmd == "new":
+            # Anyone with the link can read a pad, so the name is the password:
+            # 22 letters and digits is about 131 bits, more than a UUID4's 122.
+            import secrets, string
+            pad = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(22))
         if not pad:
             die("usage: rp use <pad-url>")
         base, doc = resolve(pad)
+        if secret:
+            keygen = run_age(["age-keygen"], b"")
+            save_key(base, doc, next(l for l in keygen.splitlines() if l.startswith("AGE-SECRET-KEY-")))
         remember(base, doc)
         os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
         with open(CONFIG, "w") as f:
-            f.write(pad.strip() + "\n")
-        print(f"default pad: {base}/#{doc}")
+            # The full link, never a bare name: the pad (and so its key) must not change
+            # server with $RUSTPAD_URL. A secret link's key lives in KEYS, not here.
+            f.write(f"{base}/#{doc}\n")
+        lock = " (encrypted)" if pad_key(base, doc) else ""
+        if cmd == "new":
+            print(share_link(base, doc))  # just the link, so `rp new | pbcopy` works
+            print(f"new private pad{lock} is now the default; " +
+                  ("send this secret link only over a private channel" if secret else
+                   "share the link only with yourself"), file=sys.stderr)
+        else:
+            print(f"default pad: {base}/#{doc}{lock}")
     elif cmd == "pull":
         base, doc = resolve(pad)
-        text = pull(base, doc)
+        text = decrypt(base, doc, pull(base, doc))
         remember(base, doc)
         sys.stdout.buffer.write(text.encode("utf-8"))
     elif cmd == "push":
         base, doc = resolve(pad)
-        n = push(base, doc, sys.stdin.buffer.read().decode("utf-8"))
+        text = sys.stdin.buffer.read().decode("utf-8")
+        push(base, doc, encrypt(base, doc, text))
         remember(base, doc)
-        print(f"pushed {n} characters to {base}/#{doc}", file=sys.stderr)
+        lock = " (encrypted)" if pad_key(base, doc) else ""
+        print(f"pushed {len(text)} characters to {base}/#{doc}{lock}", file=sys.stderr)
     elif cmd == "pads":
         pads, cur = known_pads(), current_pad()
         if not pads:
             die("rp has not used any pads yet")
         for url in pads:
-            print(f"* {url}   (current)" if url == cur else f"  {url}")
+            lock = "   (encrypted)" if pad_key(*resolve(url)) else ""
+            print(f"* {url}   (current){lock}" if url == cur else f"  {url}{lock}")
     elif cmd == "delete" and pad == "all":
         pads = known_pads()
         if not pads:

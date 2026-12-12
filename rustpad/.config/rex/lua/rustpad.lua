@@ -25,14 +25,18 @@ local function rp_ask_pad()
   for line in ((list and list.ok and list.stdout) or ""):gmatch("[^\n]+") do
     local mark, url = line:match("^(.) (%S+)")
     if url then
-      local item = { id = url, title = url:match("#(.+)$") or url, subtitle = url }
+      local locked = line:find("(encrypted)", 1, true) ~= nil
+      local item = { id = url, title = url:match("#(.+)$") or url,
+        subtitle = locked and (url .. "  ·  encrypted") or url }
       if mark == "*" then current, item.detail = item, "current" else table.insert(items, item) end
     end
   end
+  table.insert(items, 1, { id = "\0secret", title = "New secret pad",
+    subtitle = "Encrypted; secret link copied to the clipboard, send it privately" })
+  table.insert(items, 1, { id = "\0new", title = "New private pad",
+    subtitle = "Random, unguessable link; copied to the clipboard" })
   if current then table.insert(items, 1, current) end
-  local choice = #items == 0
-    and rex.ui.input{ title = "Rustpad pad", placeholder = "Type a pad name, e.g. eken1337", confirm = "Use this pad" }
-    or rex.ui.pick{
+  local choice = rex.ui.pick{
     title = "Rustpad pad",
     placeholder = current and ("Current: " .. current.title .. ". Pick another or type a new name") or "Type a pad name, e.g. eken1337",
     items = items,
@@ -40,7 +44,13 @@ local function rp_ask_pad()
   }
   local pad = type(choice) == "table" and choice.text or choice
   if not pad or pad == "" then return false end
-  local r = rex.exec({ RP, "use", pad })
+  local r
+  if pad == "\0new" or pad == "\0secret" then
+    r = rex.exec(pad == "\0new" and { RP, "new" } or { RP, "new", "--secret" })
+    if r and r.ok then rex.exec({ "pbcopy" }, { stdin = (r.stdout:gsub("%s+$", "")), env = UTF8.env }) end
+  else
+    r = rex.exec({ RP, "use", pad })
+  end
   if not (r and r.ok) then rp_fail(r and r.stderr) return false end
   rex.exec.start({ RP, "pull" }, { detach = true, stdout = false, stderr = false }) -- connect it now
   return true
