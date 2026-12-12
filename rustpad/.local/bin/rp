@@ -168,9 +168,10 @@ def age_secret_key(raw):
 def password_key(base, doc, password):
     """The pad's key from a password: the same password on the same pad gives
     everyone the same key; the pad's address as salt makes it differ per pad."""
+    # PBKDF2, not scrypt: every Python has it (macOS's /usr/bin/python3, which Rex
+    # runs, and older servers lack hashlib.scrypt). 600k rounds: OWASP's advice.
     import hashlib
-    raw = hashlib.scrypt(password.encode("utf-8"), salt=f"rp pad key {base}/#{doc}".encode(),
-                         n=2 ** 15, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
+    raw = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), f"rp pad key {base}/#{doc}".encode(), 600_000)
     return age_secret_key(raw)
 
 
