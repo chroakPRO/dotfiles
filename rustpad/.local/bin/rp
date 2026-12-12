@@ -2,14 +2,15 @@
 """rp: copy text to and from a Rustpad document.
 
   rp new           make a pad with a random, unguessable name, use it, print its link
-  rp new --secret  same, plus an encryption key: prints a secret link rp:<pad>:<key>
+  rp new --secret  same, encrypted with a shared key you type (empty: a secret link)
+  rp key [pad]     set the shared key of an encrypted pad (asks; or reads stdin)
   rp link [pad]    print the link to share (the secret link for an encrypted pad)
   rp use <pad>     remember a default pad (https://rustpad.io/#abc, or just abc)
   rp pull [pad]    print the pad's text
   rp push [pad]    replace the pad's text with stdin
-  rp delete [pad]  empty the pad's text and drop it from the list
-  rp delete all    the same for every pad that is not pinned or current (asks first; -y skips)
-  rp pin [pad]     keep a pad when you run rp delete all (rp unpin undoes it)
+  rp delete [pad]  empty the pad's text; unless pinned, also drop it from the list
+  rp delete all    the same for every pad, the current one too (asks first; -y skips)
+  rp pin [pad]     keep a pad in the list when it is deleted (rp unpin undoes it)
   rp pads          list the pads rp has used; * marks the current one
   rp stop          stop the background helper (it starts again when needed)
 
@@ -17,10 +18,11 @@ rp keeps a background helper connected to the pads you use, so a pull is
 answered from memory and a push waits for one server round trip. If the
 helper can't start, rp talks to the server directly.
 
-Encrypted pads: give the other side the secret link once (rp use <secret link>);
-after that push and pull encrypt and decrypt with age on their own, and the
-server and anyone else with the plain link see only ciphertext. Needs age
-installed (brew install age, apt install age).
+Encrypted pads: both sides type the same shared key once (rp key <pad>), or
+one sends the other the secret link (rp use <secret link>). After that push and
+pull encrypt and decrypt on their own, and the server and anyone else with the
+plain link see only ciphertext. Encryption is age's; if age isn't installed rp
+downloads the official release into ~/.local/share/rp/bin, checking its SHA-256.
 
 Rustpad has no real delete: an emptied pad's old text stays in its edit
 history on the server until the pad expires, a day after anyone last opened it.
@@ -90,29 +92,118 @@ def pad_key(base, doc):
     return path if os.path.exists(path) else None
 
 
+AGE_HOME = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "rp", "bin")
+AGE_VERSION = "v1.3.2"
+AGE_SHA256 = {  # the official release archives, as GitHub lists them
+    "darwin-arm64": "e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5",
+    "darwin-amd64": "1d1e4bc66e1427edad7739ae7616157de0e79db8b6d2a1497d7d9925fb06a539",
+    "linux-amd64": "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10",
+    "linux-arm64": "6b8dc4333c53a5a57c9e5834e3a48f92605d7154014cd07269ff3327db5d37f4",
+}
+
+
+def find_age():
+    """The age binary: on PATH, in the usual places (Rex runs rp with a short PATH),
+    or downloaded once into AGE_HOME from the official release."""
+    import shutil
+    for path in (shutil.which("age"), "/opt/homebrew/bin/age", "/usr/local/bin/age", os.path.join(AGE_HOME, "age")):
+        if path and os.access(path, os.X_OK):
+            return path
+    import hashlib, io, platform, tarfile, urllib.request
+    system = platform.system().lower()
+    machine = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower())
+    target = f"{system}-{machine}"
+    if target not in AGE_SHA256:
+        die(f"encryption needs age, and there is no download for {target}: install age yourself")
+    url = f"https://github.com/FiloSottile/age/releases/download/{AGE_VERSION}/age-{AGE_VERSION}-{target}.tar.gz"
+    print(f"rp: installing age {AGE_VERSION} for encryption (one time) …", file=sys.stderr)
+    try:
+        data = urllib.request.urlopen(url, timeout=60).read()
+    except OSError as e:
+        die(f"could not download age: {e}")
+    if hashlib.sha256(data).hexdigest() != AGE_SHA256[target]:
+        die("the age download did not match its known checksum; not installed")
+    os.makedirs(AGE_HOME, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        member = archive.getmember("age/age")
+        with open(os.path.join(AGE_HOME, "age"), "wb") as out:
+            out.write(archive.extractfile(member).read())
+    os.chmod(os.path.join(AGE_HOME, "age"), 0o755)
+    return os.path.join(AGE_HOME, "age")
+
+
 def run_age(args, data):
     import subprocess
-    try:
-        r = subprocess.run(args, input=data, capture_output=True)
-    except FileNotFoundError:
-        die(f"this pad is encrypted and needs {args[0]}: brew install age (macOS) or apt install age")
+    r = subprocess.run([find_age(), *args], input=data, capture_output=True)
     if r.returncode:
-        die(f"{args[0]}: {r.stderr.decode(errors='replace').strip()}")
+        die(f"age: {r.stderr.decode(errors='replace').strip()}")
     return r.stdout.decode("utf-8")
+
+
+def age_secret_key(raw):
+    """32 bytes as an age identity, AGE-SECRET-KEY-1…: bech32 with that prefix."""
+    charset, hrp = "qpzry9x8gf2tvdw0s3jn54khce6mua7l", "age-secret-key-"
+
+    def polymod(values):
+        chk = 1
+        for v in values:
+            top, chk = chk >> 25, (chk & 0x1ffffff) << 5 ^ v
+            for i, g in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)):
+                chk ^= g if (top >> i) & 1 else 0
+        return chk
+    data, acc, bits = [], 0, 0
+    for byte in raw:
+        acc, bits = acc << 8 | byte, bits + 8
+        while bits >= 5:
+            bits -= 5
+            data.append(acc >> bits & 31)
+    if bits:
+        data.append(acc << (5 - bits) & 31)
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    check = polymod(expanded + data + [0] * 6) ^ 1
+    data += [check >> 5 * (5 - i) & 31 for i in range(6)]
+    return (hrp + "1" + "".join(charset[d] for d in data)).upper()
+
+
+def password_key(base, doc, password):
+    """The pad's key from a password: the same password on the same pad gives
+    everyone the same key; the pad's address as salt makes it differ per pad."""
+    import hashlib
+    raw = hashlib.scrypt(password.encode("utf-8"), salt=f"rp pad key {base}/#{doc}".encode(),
+                         n=2 ** 15, r=8, p=1, maxmem=64 * 1024 * 1024, dklen=32)
+    return age_secret_key(raw)
+
+
+def read_password(prompt):
+    if sys.stdin.isatty():
+        import getpass
+        return getpass.getpass(prompt)
+    return sys.stdin.readline().rstrip("\n")
 
 
 def encrypt(base, doc, text):
     key = pad_key(base, doc)
-    return run_age(["age", "-e", "-a", "-i", key], text.encode("utf-8")) if key and text else text
+    return run_age(["-e", "-a", "-i", key], text.encode("utf-8")) if key and text else text
 
 
 def decrypt(base, doc, text):
     key = pad_key(base, doc)
-    if not key or not text:
+    locked = text.lstrip().startswith("-----BEGIN AGE ENCRYPTED FILE-----")
+    if not key:
+        if locked:  # Rex looks for "key needed" to ask for it
+            die(f"key needed: this pad is encrypted; set its shared key with: rp key {base}/#{doc}")
         return text
-    if not text.lstrip().startswith("-----BEGIN AGE ENCRYPTED FILE-----"):
+    if not text:
+        return text
+    if not locked:
         die("this pad is encrypted but holds unencrypted text: someone wrote to it without the key")
-    return run_age(["age", "-d", "-i", key], text.encode("utf-8"))
+    import subprocess
+    r = subprocess.run([find_age(), "-d", "-i", key], input=text.encode("utf-8"), capture_output=True)
+    if r.returncode:
+        if b"no identity matched" in r.stderr:
+            die(f"wrong key for this pad; set it again with: rp key {base}/#{doc}")
+        die(f"age: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout.decode("utf-8")
 
 
 def share_link(base, doc):
@@ -167,6 +258,15 @@ def forget(url):
     key = pad_key(*resolve(url))
     if key:
         os.remove(key)
+
+
+def drop(url):
+    """After a pad is emptied: forget it unless pinned, and unset it if it was current."""
+    if url in read_list(PINNED):
+        return
+    if url == current_pad():
+        os.remove(CONFIG)
+    forget(url)
 
 
 def known_pads():
@@ -541,6 +641,19 @@ def main():
         helper()
     elif cmd == "stop":
         print("helper stopped" if ask_helper({"cmd": "stop"}, start=False) else "helper was not running", file=sys.stderr)
+    elif cmd in ("key", "password"):
+        base, doc = resolve(pad)
+        password = read_password(f"Shared key for {base}/#{doc}: ")
+        if not password:
+            die("no key given")
+        save_key(base, doc, password_key(base, doc, password))
+        remember(base, doc)
+        try:  # check it against what is already on the pad
+            decrypt(base, doc, pull(base, doc))
+        except SystemExit:
+            os.remove(key_file(base, doc))
+            raise
+        print(f"key set for {base}/#{doc}", file=sys.stderr)
     elif cmd == "link":
         print(share_link(*resolve(pad)))
     elif cmd in ("use", "new"):
@@ -554,8 +667,9 @@ def main():
             die("usage: rp use <pad-url>")
         base, doc = resolve(pad)
         if secret:
-            keygen = run_age(["age-keygen"], b"")
-            save_key(base, doc, next(l for l in keygen.splitlines() if l.startswith("AGE-SECRET-KEY-")))
+            password = read_password("Shared key for the new pad (empty: make a secret link instead): ") \
+                if sys.stdin.isatty() or "--password" in args else ""
+            save_key(base, doc, password_key(base, doc, password) if password else age_secret_key(secrets.token_bytes(32)))
         remember(base, doc)
         os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
         with open(CONFIG, "w") as f:
@@ -564,9 +678,12 @@ def main():
             f.write(f"{base}/#{doc}\n")
         lock = " (encrypted)" if pad_key(base, doc) else ""
         if cmd == "new":
-            print(share_link(base, doc))  # just the link, so `rp new | pbcopy` works
+            # Just the link, so `rp new | pbcopy` works. With a shared key the plain
+            # link is the one to send: the other side types the key themselves.
+            print(f"{base}/#{doc}" if secret and password else share_link(base, doc))
             print(f"new private pad{lock} is now the default; " +
-                  ("send this secret link only over a private channel" if secret else
+                  ("send the link; tell the key separately" if secret and password else
+                   "send this secret link only over a private channel" if secret else
                    "share the link only with yourself"), file=sys.stderr)
         else:
             print(f"default pad: {base}/#{doc}{lock}")
@@ -578,6 +695,8 @@ def main():
     elif cmd == "push":
         base, doc = resolve(pad)
         text = sys.stdin.buffer.read().decode("utf-8")
+        if not pad_key(base, doc):
+            decrypt(base, doc, pull(base, doc))  # dies with "key needed" if the pad is encrypted
         push(base, doc, encrypt(base, doc, text))
         remember(base, doc)
         lock = " (encrypted)" if pad_key(base, doc) else ""
@@ -597,15 +716,16 @@ def main():
         set_pinned(url, cmd == "pin")
         print(f"{cmd}ned {url}", file=sys.stderr)
     elif cmd == "delete" and pad == "all":
-        cur, pins = current_pad(), read_list(PINNED)
-        keep = [u for u in known_pads() if u == cur or u in pins]
-        pads = [u for u in known_pads() if u not in keep]
+        pads, pins = known_pads(), read_list(PINNED)
         if not pads:
-            die("nothing to delete: every pad is pinned or current")
+            die("rp has not used any pads yet")
         if "-y" not in args:
-            print("This empties and forgets:\n  " + "\n  ".join(pads), file=sys.stderr)
-            if keep:
-                print("Keeping (pinned or current):\n  " + "\n  ".join(keep), file=sys.stderr)
+            print(f"This empties all {len(pads)} pads.", file=sys.stderr)
+            gone = [u for u in pads if u not in pins]
+            if gone:
+                print("Dropped from the list (not pinned):\n  " + "\n  ".join(gone), file=sys.stderr)
+            if len(gone) < len(pads):
+                print("Kept in the list (pinned):\n  " + "\n  ".join(u for u in pads if u in pins), file=sys.stderr)
             if not sys.stdin.isatty():
                 die("not asking without a terminal; add -y to go ahead")
             if input("Empty all of them? [y/N] ").strip().lower() not in ("y", "yes"):
@@ -624,14 +744,14 @@ def main():
             t.start()
         for t in threads:
             t.join()
-        for url in emptied:  # after the threads: forget() rewrites shared list files
-            forget(url)
+        for url in emptied:  # after the threads: drop() rewrites shared list files
+            drop(url)
         if failed:
             die(f"{len(failed)} of {len(pads)} pads could not be emptied")
     elif cmd == "delete":
         base, doc = resolve(pad)
         push(base, doc, "")
-        forget(f"{base}/#{doc}")
+        drop(f"{base}/#{doc}")
         print(f"emptied {base}/#{doc}", file=sys.stderr)
     else:
         die(f"unknown command {cmd!r}; try rp --help")

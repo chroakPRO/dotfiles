@@ -17,6 +17,32 @@ local function rp_fail(text)
   rex.ui.pick{ title = "Rustpad", items = { { id = "ok", title = text } }, timeout = 60 }
 end
 
+-- Ask for a pad's shared key and save it; true when rp accepted it.
+local function rp_ask_key(pad, why)
+  local key = rex.ui.input{ title = "Shared key", confirm = "Use this key",
+    placeholder = (why or "The key you both know") .. (pad and ("  ·  " .. (pad:match("#(.+)$") or pad)) or "") }
+  if key == nil or key == "" then return false end
+  local args = { RP, "key" }
+  if pad then table.insert(args, pad) end
+  local r = rex.exec(args, { stdin = key .. "\n", timeout = 30 })
+  if not (r and r.ok) then rp_fail(r and r.stderr) return false end
+  return true
+end
+
+-- Run rp; if the pad needs its shared key (or the saved one is wrong), ask for
+-- it once and try again.
+local function rp_run(args, opts)
+  local r = rex.exec(args, opts)
+  local err = r and r.stderr or ""
+  if r and not r.ok and (err:find("key needed", 1, true) or err:find("wrong key", 1, true)) then
+    local pad = err:match("rp key (%S+)")
+    if rp_ask_key(pad, err:find("wrong key", 1, true) and "Wrong key, try again" or "This pad is encrypted: type its key") then
+      r = rex.exec(args, opts)
+    end
+  end
+  return r
+end
+
 -- The pads rp has used, as { url, title, current, pinned, encrypted } in rp's order.
 local function rp_pads()
   local pads = {}
@@ -31,14 +57,14 @@ local function rp_pads()
   return pads
 end
 
--- Tick the pads to pin; rp delete all keeps those.
+-- Tick the pads to pin; deleting empties them but keeps them in the list.
 local function rp_choose_pins(pads)
   local items = {}
   for _, p in ipairs(pads) do
     table.insert(items, { id = p.url, title = p.title, subtitle = p.url, selected = p.pinned,
       detail = p.current and "current" or nil })
   end
-  local chosen = rex.ui.pick{ title = "Pinned pads", placeholder = "Tick the pads to keep, then press Enter",
+  local chosen = rex.ui.pick{ title = "Pinned pads", placeholder = "Tick the pads to keep in the list, then press Enter",
     items = items, multiple = true }
   if type(chosen) ~= "table" then return end
   local want = {}
@@ -52,17 +78,19 @@ local function rp_choose_pins(pads)
   rp_sound("Glass")
 end
 
--- Empty and forget every pad that is neither pinned nor current, after asking.
-local function rp_delete_unpinned(pads)
-  local doomed = {}
-  for _, p in ipairs(pads) do
-    if not p.pinned and not p.current then table.insert(doomed, p.title) end
-  end
-  if #doomed == 0 then return rp_fail("Nothing to delete: every pad is pinned or current") end
-  local answer = rex.ui.pick{ title = "Delete unpinned pads", items = {
+-- Empty every pad, the current one too, after asking. Pinned pads stay in the
+-- list; the rest are forgotten (if the current one goes, no pad is set).
+local function rp_delete_all(pads)
+  if #pads == 0 then return rp_fail("rp has not used any pads yet") end
+  local gone, kept = {}, {}
+  for _, p in ipairs(pads) do table.insert(p.pinned and kept or gone, p.title) end
+  local what = "Empty all " .. #pads .. " pad" .. (#pads == 1 and "" or "s")
+  local details = {}
+  if #gone > 0 then table.insert(details, "drop " .. table.concat(gone, ", ")) end
+  if #kept > 0 then table.insert(details, "keep pinned " .. table.concat(kept, ", ")) end
+  local answer = rex.ui.pick{ title = "Delete all pads", items = {
     { id = "no", title = "Cancel" },
-    { id = "yes", title = "Empty and forget " .. #doomed .. " pad" .. (#doomed == 1 and "" or "s"),
-      subtitle = table.concat(doomed, ", ") },
+    { id = "yes", title = what, subtitle = table.concat(details, "  ·  ") },
   } }
   if answer ~= "yes" then return end
   local r = rex.exec({ RP, "delete", "all", "-y" }, { timeout = 60 })
@@ -72,7 +100,15 @@ end
 
 -- Make a new random pad (encrypted if secret), switch to it, copy its link.
 local function rp_new(secret)
-  local r = rex.exec(secret and { RP, "new", "--secret" } or { RP, "new" })
+  local r
+  if secret then
+    local key = rex.ui.input{ title = "Shared key for the new pad",
+      placeholder = "A key you both know (empty: make a secret link instead)", confirm = "Create encrypted pad" }
+    if key == nil then return false end
+    r = rex.exec({ RP, "new", "--secret", "--password" }, { stdin = key .. "\n" })
+  else
+    r = rex.exec({ RP, "new" })
+  end
   if not (r and r.ok) then rp_fail(r and r.stderr) return false end
   rex.exec({ "pbcopy" }, { stdin = (r.stdout:gsub("%s+$", "")), env = UTF8.env })
   rex.exec.start({ RP, "pull" }, { detach = true, stdout = false, stderr = false }) -- connect it now
@@ -80,7 +116,7 @@ local function rp_new(secret)
 end
 
 -- Pick a pad rp has used (current one first, then pinned) or type a new one, and
--- save it. Also the place to pin pads and delete unpinned ones. Returns true when
+-- save it. Also the place to pin pads and delete them all. Returns true when
 -- a pad was saved.
 local function rp_ask_pad()
   local pads, current, items, pinned, rest = rp_pads(), nil, {}, {}, {}
@@ -93,14 +129,16 @@ local function rp_ask_pad()
   if current then table.insert(items, current) end
   table.insert(items, { id = "\0new", title = "New private pad",
     subtitle = "Random, unguessable link; copied to the clipboard" })
-  table.insert(items, { id = "\0secret", title = "New secret pad",
-    subtitle = "Encrypted; secret link copied to the clipboard, send it privately" })
+  table.insert(items, { id = "\0secret", title = "New encrypted pad (shared key)",
+    subtitle = "Type a key you both know; the link is copied to send" })
   for _, item in ipairs(pinned) do table.insert(items, item) end
   for _, item in ipairs(rest) do table.insert(items, item) end
   if #pads > 0 then
-    table.insert(items, { id = "\0pins", title = "Pinned pads…", subtitle = "Choose which pads Delete unpinned keeps" })
-    table.insert(items, { id = "\0purge", title = "Delete unpinned pads…",
-      subtitle = "Empty and forget every pad that isn't pinned or current" })
+    table.insert(items, { id = "\0key", title = "Set shared key…",
+      subtitle = "Type the key for the current pad (when someone else made it)" })
+    table.insert(items, { id = "\0pins", title = "Pinned pads…", subtitle = "Choose which pads stay in the list after deleting" })
+    table.insert(items, { id = "\0purge", title = "Delete all pads…",
+      subtitle = "Empty every pad; unpinned ones are dropped from the list" })
   end
   local choice = rex.ui.pick{
     title = "Rustpad pad",
@@ -110,8 +148,9 @@ local function rp_ask_pad()
   }
   local pad = type(choice) == "table" and choice.text or choice
   if not pad or pad == "" then return false end
+  if pad == "\0key" then if rp_ask_key(nil) then rp_sound("Glass") end return false end
   if pad == "\0pins" then rp_choose_pins(pads) return false end
-  if pad == "\0purge" then rp_delete_unpinned(pads) return false end
+  if pad == "\0purge" then rp_delete_all(pads) return false end
   if pad == "\0new" or pad == "\0secret" then return rp_new(pad == "\0secret") end
   local r = rex.exec({ RP, "use", pad })
   if not (r and r.ok) then rp_fail(r and r.stderr) return false end
@@ -131,7 +170,7 @@ rex.action{
   keywords = "rustpad pad pull paste",
   run = function()
     if not rp_have_pad() then return end
-    local r = rex.exec({ RP, "pull" }, { timeout = 20 })
+    local r = rp_run({ RP, "pull" }, { timeout = 20 })
     if not (r and r.ok) then return rp_fail(r and r.stderr) end
     if r.stdout == "" then return rp_fail("The pad is empty") end
     rex.exec({ "pbcopy" }, { stdin = r.stdout, env = UTF8.env })
@@ -147,7 +186,7 @@ rex.action{
     local clip = rex.exec({ "pbpaste" }, UTF8)
     if not (clip and clip.ok) or clip.stdout == "" then return rp_fail("The clipboard is empty") end
     if not rp_have_pad() then return end
-    local r = rex.exec({ RP, "push" }, { stdin = clip.stdout, timeout = 30 })
+    local r = rp_run({ RP, "push" }, { stdin = clip.stdout, timeout = 30 })
     if not (r and r.ok) then return rp_fail(r and r.stderr) end
     rp_sound("Glass")
   end,
@@ -172,10 +211,18 @@ rex.action{
 
 rex.action{
   name = "rustpad_new_secret",
-  title = "Rustpad: New Secret Pad (Encrypted)",
-  description = "Switch to a new encrypted pad and copy its secret link; send that link privately.",
-  keywords = "rustpad pad new secret encrypted encrypt age create",
+  title = "Rustpad: New Encrypted Pad (Shared Key)",
+  description = "Switch to a new pad encrypted with a key you both know, and copy its link to send.",
+  keywords = "rustpad pad new secret encrypted encrypt key password shared age create",
   run = function() if rp_new(true) then rp_sound("Glass") end end,
+}
+
+rex.action{
+  name = "rustpad_set_key",
+  title = "Rustpad: Set Shared Key…",
+  description = "Type the shared key for the current pad, e.g. one someone else made.",
+  keywords = "rustpad pad key password shared encrypted decrypt set",
+  run = function() if rp_have_pad() and rp_ask_key(nil) then rp_sound("Glass") end end,
 }
 
 rex.action{
@@ -195,17 +242,17 @@ rex.action{
 rex.action{
   name = "rustpad_pins",
   title = "Rustpad: Pinned Pads…",
-  description = "Tick the pads to keep when deleting unpinned pads.",
+  description = "Tick the pads that stay in the list when pads are deleted.",
   keywords = "rustpad pad pin unpin pinned keep",
   run = function() rp_choose_pins(rp_pads()) end,
 }
 
 rex.action{
-  name = "rustpad_delete_unpinned",
-  title = "Rustpad: Delete Unpinned Pads…",
-  description = "Empty and forget every pad that isn't pinned or current, after asking.",
-  keywords = "rustpad pad delete remove clear unpinned cleanup",
-  run = function() rp_delete_unpinned(rp_pads()) end,
+  name = "rustpad_delete_all",
+  title = "Rustpad: Delete All Pads…",
+  description = "Empty every pad, after asking; unpinned ones are dropped from the list.",
+  keywords = "rustpad pad delete remove clear all unpinned cleanup empty",
+  run = function() rp_delete_all(rp_pads()) end,
 }
 
 rex.bind("shift+cmd+u", "rustpad_pull")
