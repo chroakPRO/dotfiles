@@ -44,13 +44,8 @@ SOCK = os.path.join(os.path.dirname(CONFIG), "helper.sock")  # the background he
 SYNC = os.path.join(os.path.dirname(CONFIG), "sync")  # the running sync: {"token", "pad"}; its mtime is a heartbeat
 SYNC_LOG = SYNC + ".log"
 KEYS = os.path.join(os.path.dirname(CONFIG), "keys")  # one age key file per encrypted pad
-if os.name == "nt":  # an older rp could lock this folder to elevated shells only (see save_key)
-    try:
-        os.listdir(KEYS)
-    except PermissionError:
-        KEYS += "-user"
-    except OSError:
-        pass
+if os.name == "nt":  # an older rp could lock "keys" to admin shells only (see save_key);
+    KEYS += "-user"   # this one works the same in admin and normal shells
 SYNC_PAD = os.path.join(os.path.dirname(CONFIG), "sync-pad")  # the pad the sync key leads to
 MAX_CHARS = 256 * 1024  # the server rejects a document longer than this
 HELPER_IDLE = 12 * 3600  # the helper exits after this long without a request
@@ -346,6 +341,28 @@ def sync_loop(base, doc, token):
 
 
 def read_password(prompt):
+    """Read a key without showing it; a * per character, so you see it is typing."""
+    if sys.stdin.isatty() and os.name == "nt":
+        import msvcrt
+        print(prompt, end="", file=sys.stderr, flush=True)
+        chars = []
+        while True:
+            c = msvcrt.getwch()
+            if c in "\r\n":
+                break
+            if c == "\x03":
+                raise KeyboardInterrupt
+            if c in "\b\x7f":  # the console sends \b, a terminal \x7f
+                if chars:
+                    chars.pop()
+                    print("\b \b", end="", file=sys.stderr, flush=True)
+            elif c in "\x00\xe0":
+                msvcrt.getwch()  # arrow and function keys come as two characters
+            else:
+                chars.append(c)
+                print("*", end="", file=sys.stderr, flush=True)
+        print(file=sys.stderr)
+        return "".join(chars)
     if sys.stdin.isatty():
         import getpass
         return getpass.getpass(prompt)
@@ -855,7 +872,8 @@ def main():
         if sub == "key" or (pad in (None, "on") and not os.path.exists(SYNC_PAD)):
             phrase = read_password("Sync key (type the same phrase on every machine): ")
             if len(phrase) < 12:
-                die("use a longer sync key, 12 characters or more: it is all that protects your clipboard")
+                die(f"that sync key has {len(phrase)} characters; use 12 or more (e.g. 4 random words): "
+                    "it is all that protects your clipboard")
             base, doc = sync_key(phrase)
             print(f"sync key saved; code {sync_code(doc)} (your other machines should show the same)",
                   file=sys.stderr)
