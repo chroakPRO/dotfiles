@@ -7,8 +7,9 @@
   rp use <pad>     remember a default pad (https://rustpad.io/#abc, or just abc)
   rp pull [pad]    print the pad's text
   rp push [pad]    replace the pad's text with stdin
-  rp delete [pad]  empty the pad's text
-  rp delete all    empty every pad rp has used (asks first; -y skips)
+  rp delete [pad]  empty the pad's text and drop it from the list
+  rp delete all    the same for every pad that is not pinned or current (asks first; -y skips)
+  rp pin [pad]     keep a pad when you run rp delete all (rp unpin undoes it)
   rp pads          list the pads rp has used; * marks the current one
   rp stop          stop the background helper (it starts again when needed)
 
@@ -30,6 +31,7 @@ import base64, json, os, socket, ssl, struct, sys, threading, time, urllib.parse
 
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "rp", "pad")
 HISTORY = os.path.join(os.path.dirname(CONFIG), "pads")  # every pad rp has used
+PINNED = os.path.join(os.path.dirname(CONFIG), "pinned")  # pads rp delete all keeps
 SOCK = os.path.join(os.path.dirname(CONFIG), "helper.sock")  # the background helper
 KEYS = os.path.join(os.path.dirname(CONFIG), "keys")  # one age key file per encrypted pad
 MAX_CHARS = 256 * 1024  # the server rejects a document longer than this
@@ -138,6 +140,33 @@ def current_pad():
     except FileNotFoundError:
         return None
     return "{}/#{}".format(*resolve(pad)) if pad else None
+
+
+def read_list(path):
+    try:
+        return [line.strip() for line in open(path) if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def write_list(path, urls):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("".join(u + "\n" for u in urls))
+
+
+def set_pinned(url, on):
+    pins = [u for u in read_list(PINNED) if u != url]
+    write_list(PINNED, pins + [url] if on else pins)
+
+
+def forget(url):
+    """Drop a pad from the pad list, the pins, and its key."""
+    write_list(HISTORY, [u for u in read_list(HISTORY) if u != url])
+    set_pinned(url, False)
+    key = pad_key(*resolve(url))
+    if key:
+        os.remove(key)
 
 
 def known_pads():
@@ -557,24 +586,36 @@ def main():
         pads, cur = known_pads(), current_pad()
         if not pads:
             die("rp has not used any pads yet")
+        pins = read_list(PINNED)
         for url in pads:
-            lock = "   (encrypted)" if pad_key(*resolve(url)) else ""
-            print(f"* {url}   (current){lock}" if url == cur else f"  {url}{lock}")
+            tags = "".join(f"   ({t})" for t, on in (("current", url == cur), ("pinned", url in pins),
+                                                    ("encrypted", pad_key(*resolve(url)))) if on)
+            print(f"{'*' if url == cur else ' '} {url}{tags}")
+    elif cmd in ("pin", "unpin"):
+        url = "{}/#{}".format(*resolve(pad))
+        remember(*resolve(url))
+        set_pinned(url, cmd == "pin")
+        print(f"{cmd}ned {url}", file=sys.stderr)
     elif cmd == "delete" and pad == "all":
-        pads = known_pads()
+        cur, pins = current_pad(), read_list(PINNED)
+        keep = [u for u in known_pads() if u == cur or u in pins]
+        pads = [u for u in known_pads() if u not in keep]
         if not pads:
-            die("rp has not used any pads yet")
+            die("nothing to delete: every pad is pinned or current")
         if "-y" not in args:
-            print("This empties:\n  " + "\n  ".join(pads), file=sys.stderr)
+            print("This empties and forgets:\n  " + "\n  ".join(pads), file=sys.stderr)
+            if keep:
+                print("Keeping (pinned or current):\n  " + "\n  ".join(keep), file=sys.stderr)
             if not sys.stdin.isatty():
                 die("not asking without a terminal; add -y to go ahead")
             if input("Empty all of them? [y/N] ").strip().lower() not in ("y", "yes"):
                 die("nothing deleted")
-        failed = []
+        failed, emptied = [], []
 
         def empty(url):
             try:
                 push(*resolve(url), "")
+                emptied.append(url)
                 print(f"emptied {url}", file=sys.stderr)
             except SystemExit:
                 failed.append(url)
@@ -583,12 +624,14 @@ def main():
             t.start()
         for t in threads:
             t.join()
+        for url in emptied:  # after the threads: forget() rewrites shared list files
+            forget(url)
         if failed:
             die(f"{len(failed)} of {len(pads)} pads could not be emptied")
     elif cmd == "delete":
         base, doc = resolve(pad)
         push(base, doc, "")
-        remember(base, doc)
+        forget(f"{base}/#{doc}")
         print(f"emptied {base}/#{doc}", file=sys.stderr)
     else:
         die(f"unknown command {cmd!r}; try rp --help")
