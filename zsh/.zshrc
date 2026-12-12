@@ -124,7 +124,9 @@ fi
 unset __conda_setup
 # <<< conda initialize <<<
 
-eval "$(zoxide init zsh)"
+if (( $+commands[zoxide] )); then
+  eval "$(zoxide init zsh)"
+fi
 
 [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
 
@@ -429,3 +431,35 @@ tip() {
     fi
   done
 }
+export PATH="$HOME/.local/bin:$PATH"
+export NVM_DIR="$HOME/.nvm"
+[ -s "/opt/homebrew/opt/nvm/nvm.sh" ] && \. "/opt/homebrew/opt/nvm/nvm.sh"
+[ -s "/opt/homebrew/opt/nvm/etc/bash_completion.d/nvm" ] && \. "/opt/homebrew/opt/nvm/etc/bash_completion.d/nvm"
+
+# ChatGPT in the terminal (OpenTUI client in ~/.local/share/chatgpt-web-client/tui)
+#   gpt          new chat
+#   gpt -r       reopen your last chat
+#   gpt -r ID    open a specific chat
+gpt() { bun --cwd "$HOME/.local/share/chatgpt-web-client/tui" src/index.tsx "$@"; }
+
+# >>> rex-agent-restore >>>
+[[ -r '/opt/homebrew/share/rex-agent-restore/rex-agent-restore.zsh' ]] && source '/opt/homebrew/share/rex-agent-restore/rex-agent-restore.zsh'
+# <<< rex-agent-restore <<<
+
+# >>> md-viewer: report the folder to Rex from zsh (managed by md-viewer setup; edits are replaced) >>>
+if [[ -o interactive && -n "${REX_BLOCK-}${REX_SESSION-}" ]]; then
+  __md_viewer_osc7() {
+    emulate -L zsh
+    setopt extendedglob
+    local LC_ALL=C
+    printf '\e]7;file://%s%s\e\\' "$HOST" "${PWD//(#m)[^A-Za-z0-9\/._~-]/%${(l:2::0:)$(( [##16] #MATCH & 255 ))}}"
+  }
+  __md_viewer_osc7_chpwd() {
+    [[ -t 1 ]] && __md_viewer_osc7
+    return 0
+  }
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd __md_viewer_osc7
+  add-zsh-hook chpwd __md_viewer_osc7_chpwd
+fi
+# <<< md-viewer zsh <<<
